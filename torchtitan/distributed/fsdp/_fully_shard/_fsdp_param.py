@@ -66,19 +66,28 @@ case, the all-gather output and unsharded parameter share the same
 data, so we use storage resizing on the all-gather output.
 """
 
-lib = torch.library.Library("fsdp", "FRAGMENT")  # noqa: TOR901
+def _op_exists(opname: str) -> bool:
+    # opname is expected like "fsdp::copy_"
+    try:
+        ns, name = opname.split("::", 1)
+        ns_mod = getattr(torch.ops, ns)
+        return hasattr(ns_mod, name)
+    except Exception:
+        return False
 
-lib.define("copy_(Tensor(a!) tensor, Tensor data) -> ()")
 
+if not _op_exists("fsdp::copy_"):
+    lib = torch.library.Library("fsdp", "FRAGMENT")  # noqa: TOR901
+    lib.define("copy_(Tensor(a!) tensor, Tensor data) -> ()")
 
-@torch.library.impl(lib, "copy_", "Meta")
-@torch.library.impl(lib, "copy_", "CUDA")
-@torch.library.impl(lib, "copy_", "XPU")
-@torch.library.impl(lib, "copy_", "HPU")
-@torch.library.impl(lib, "copy_", "CPU")
-@torch.library.impl(lib, "copy_", "MTIA")
-def copy_(tensor, data):
-    tensor.copy_(data)
+    def _copy_impl(tensor, data):
+        tensor.copy_(data)
+
+    for _backend in ("Meta", "CUDA", "XPU", "HPU", "CPU", "MTIA"):
+        torch.library.impl(lib, "copy_", _backend)(_copy_impl)
+else:
+    # Operator already provided by upstream torch; reuse it.
+    lib = None
 
 
 """
@@ -129,16 +138,21 @@ But maybe there are few enough mutations induced by FSDP for this to matter.
 """
 
 
-@torch.library.impl(lib, "copy_", "Functionalize")
-def copy__functionalize(tensor, data):
-    torch._sync(tensor)
-    torch._sync(data)
-    tensor_inner = torch._from_functional_tensor(tensor)
-    data_inner = torch._from_functional_tensor(data)
-    with torch._C._ExcludeDispatchKeyGuard(
-        torch._C.DispatchKeySet(torch._C.DispatchKey.Functionalize)
-    ):
-        torch.ops.fsdp.copy_.default(tensor_inner, data_inner)
+if lib is not None:
+    @torch.library.impl(lib, "copy_", "Functionalize")
+    def copy__functionalize(tensor, data):
+        torch._sync(tensor)
+        torch._sync(data)
+        tensor_inner = torch._from_functional_tensor(tensor)
+        data_inner = torch._from_functional_tensor(data)
+        with torch._C._ExcludeDispatchKeyGuard(
+            torch._C.DispatchKeySet(torch._C.DispatchKey.Functionalize)
+        ):
+            torch.ops.fsdp.copy_.default(tensor_inner, data_inner)
+else:
+    # Fallback: reuse existing operator implementation; no need to register.
+    def copy__functionalize(tensor, data):
+        torch.ops.fsdp.copy_(tensor, data)
 
 
 torch.fx.node.has_side_effect(torch.ops.fsdp.copy_.default)

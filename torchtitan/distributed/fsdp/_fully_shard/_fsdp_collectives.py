@@ -33,19 +33,49 @@ class AllGatherResult(NamedTuple):
     all_gather_input_split_sizes: list[int]
 
 
-lib = torch.library.Library("fsdp", "FRAGMENT")  # noqa: TOR901
+def _op_exists(opname: str) -> bool:
+    # opname is expected like "fsdp::all_gather_copy_in"
+    try:
+        ns, name = opname.split("::", 1)
+        ns_mod = getattr(torch.ops, ns)
+        return hasattr(ns_mod, name)
+    except Exception:
+        return False
 
-lib.define(
-    """
-    all_gather_copy_in(
-        Tensor[] all_gather_inputs,
-        Tensor all_gather_output,
-        SymInt[] inp_split_sizes,
-        SymInt all_gather_input_numel,
-        SymInt rank
-    ) -> (Tensor, Tensor)
-    """
-)
+
+def _register_all_gather_copy_in() -> None:
+    if _op_exists("fsdp::all_gather_copy_in"):
+        return
+    lib = torch.library.Library("fsdp", "FRAGMENT")  # noqa: TOR901
+    lib.define(
+        """
+        all_gather_copy_in(
+            Tensor[] all_gather_inputs,
+            Tensor all_gather_output,
+            SymInt[] inp_split_sizes,
+            SymInt all_gather_input_numel,
+            SymInt rank
+        ) -> (Tensor, Tensor)
+        """
+    )
+
+    def _impl(
+        all_gather_inputs: list[torch.Tensor],
+        all_gather_output: torch.Tensor,
+        inp_split_sizes: list[int],
+        all_gather_input_numel: int,
+        rank: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        all_gather_input = all_gather_output.narrow(
+            0, all_gather_input_numel * rank, all_gather_input_numel
+        )
+        foreach_copy_dsts = torch.split(all_gather_input, inp_split_sizes)
+        with torch.no_grad():
+            torch._foreach_copy_(foreach_copy_dsts, all_gather_inputs)
+        return all_gather_input, all_gather_output
+
+    for _backend in ("Meta", "CUDA", "XPU", "HPU", "CPU", "MTIA", "PrivateUse1"):
+        torch.library.impl(lib, "all_gather_copy_in", _backend)(_impl)
 
 
 class DefaultAllocMixin:
@@ -152,85 +182,50 @@ class ProcessGroupAllocReduceScatter(ProcessGroupAllocMixin, ReduceScatter):
         )
 
 
-@torch.library.impl(lib, "all_gather_copy_in", "Meta")
-def all_gather_copy_in_meta(
-    all_gather_inputs: list[torch.Tensor],
-    all_gather_output: torch.Tensor,
-    inp_split_sizes: list[int],
-    all_gather_input_numel: int,
-    rank: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    all_gather_input = all_gather_output.narrow(
-        0, all_gather_input_numel * rank, all_gather_input_numel
-    )
-    return all_gather_input, all_gather_output
-
-
-@torch.library.impl(lib, "all_gather_copy_in", "CUDA")
-@torch.library.impl(lib, "all_gather_copy_in", "XPU")
-@torch.library.impl(lib, "all_gather_copy_in", "HPU")
-@torch.library.impl(lib, "all_gather_copy_in", "CPU")
-@torch.library.impl(lib, "all_gather_copy_in", "MTIA")
-@torch.library.impl(lib, "all_gather_copy_in", "PrivateUse1")
-def all_gather_copy_in_cuda(
-    all_gather_inputs: list[torch.Tensor],
-    all_gather_output: torch.Tensor,
-    inp_split_sizes: list[int],
-    all_gather_input_numel: int,
-    rank: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    all_gather_input = all_gather_output.narrow(
-        0, all_gather_input_numel * rank, all_gather_input_numel
-    )
-    foreach_copy_dsts = torch.split(all_gather_input, inp_split_sizes)
-    with torch.no_grad():
-        torch._foreach_copy_(foreach_copy_dsts, all_gather_inputs)
-    return all_gather_input, all_gather_output
-
-
-lib.define(
-    "split_with_sizes_copy(Tensor all_gather_output, SymInt[] all_gather_input_split_sizes, int dim=0, *, Tensor(a!)[] out) -> ()"
-)
-
-
-@torch.library.impl(lib, "split_with_sizes_copy", "Meta")
-@torch.library.impl(lib, "split_with_sizes_copy", "CUDA")
-@torch.library.impl(lib, "split_with_sizes_copy", "XPU")
-@torch.library.impl(lib, "split_with_sizes_copy", "HPU")
-@torch.library.impl(lib, "split_with_sizes_copy", "CPU")
-@torch.library.impl(lib, "split_with_sizes_copy", "MTIA")
-@torch.library.impl(lib, "split_with_sizes_copy", "PrivateUse1")
-def split_with_sizes_copy(
-    all_gather_output: torch.Tensor,
-    all_gather_input_split_sizes: list[int],
-    dim: int = 0,
-    *,
-    out: list[torch.Tensor],
-) -> None:
-    torch.split_with_sizes_copy(
-        all_gather_output, all_gather_input_split_sizes, dim=dim, out=out
+def _register_split_with_sizes_copy() -> None:
+    if _op_exists("fsdp::split_with_sizes_copy"):
+        return
+    lib = torch.library.Library("fsdp", "FRAGMENT")  # noqa: TOR901
+    lib.define(
+        "split_with_sizes_copy(Tensor all_gather_output, SymInt[] all_gather_input_split_sizes, int dim=0, *, Tensor(a!)[] out) -> ()"
     )
 
+    def _impl(
+        all_gather_output: torch.Tensor,
+        all_gather_input_split_sizes: list[int],
+        dim: int = 0,
+        *,
+        out: list[torch.Tensor],
+    ) -> None:
+        torch.split_with_sizes_copy(
+            all_gather_output, all_gather_input_split_sizes, dim=dim, out=out
+        )
 
-lib.define(
-    "chunk_cat(Tensor[] tensors, int dim, int num_chunks, *, Tensor(a!) out) -> ()"
-)
+    for _backend in ("Meta", "CUDA", "XPU", "HPU", "CPU", "MTIA", "PrivateUse1"):
+        torch.library.impl(lib, "split_with_sizes_copy", _backend)(_impl)
 
 
-@torch.library.impl(lib, "chunk_cat", "Meta")
-@torch.library.impl(lib, "chunk_cat", "CUDA")
-@torch.library.impl(lib, "chunk_cat", "XPU")
-@torch.library.impl(lib, "chunk_cat", "HPU")
-@torch.library.impl(lib, "chunk_cat", "CPU")
-@torch.library.impl(lib, "chunk_cat", "MTIA")
-@torch.library.impl(lib, "chunk_cat", "PrivateUse1")
-def chunk_cat(
-    tensors: list[torch.Tensor],
-    dim: int,
-    num_chunks: int,
-    out: torch.Tensor,
-) -> None:
-    torch._chunk_cat(tensors, dim, num_chunks, out=out)
+def _register_chunk_cat() -> None:
+    if _op_exists("fsdp::chunk_cat"):
+        return
+    lib = torch.library.Library("fsdp", "FRAGMENT")  # noqa: TOR901
+    lib.define("chunk_cat(Tensor[] tensors, int dim, int num_chunks, *, Tensor(a!) out) -> ()")
+
+    def _impl(
+        tensors: list[torch.Tensor],
+        dim: int,
+        num_chunks: int,
+        out: torch.Tensor,
+    ) -> None:
+        torch._chunk_cat(tensors, dim, num_chunks, out=out)
+
+    for _backend in ("Meta", "CUDA", "XPU", "HPU", "CPU", "MTIA", "PrivateUse1"):
+        torch.library.impl(lib, "chunk_cat", _backend)(_impl)
+
+
+_register_all_gather_copy_in()
+_register_split_with_sizes_copy()
+_register_chunk_cat()
 
 
 @torch.no_grad()
