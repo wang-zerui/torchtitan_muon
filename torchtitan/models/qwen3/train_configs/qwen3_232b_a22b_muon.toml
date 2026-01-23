@@ -1,0 +1,80 @@
+# Muon-based preset for Qwen3 232B-A22B (MoE) training.
+# Assumes expert parallel degree 8, no tensor parallel (Muon forbids FSDP+TP),
+# and FSDP sharding across the full world size (dp_shard = -1 -> auto).
+
+[job]
+dump_folder = "./outputs"
+description = "Qwen3 232B-A22B training with Muon"
+
+[profiling]
+enable_profiling = true 
+save_traces_folder = "profile_trace"
+profile_freq = 100
+
+[metrics]
+log_freq = 10
+enable_tensorboard = false
+save_tb_folder = "tb"
+
+[model]
+name = "qwen3"
+flavor = "232B-A22B"
+hf_assets_path = "./assets/hf/Qwen3-232B-A22B"
+# converters = ["float8"]
+
+[optimizer]
+name = "Muon"
+lr = 2e-4
+eps = 1e-8
+weight_decay = 0.1
+scalar_opt = "adamw"
+muon_adjust_lr = "spectral_norm"
+muon_use_triton = true
+muon_cautious_wd = true
+muon_flatten = true
+
+[lr_scheduler]
+warmup_steps = 2000
+decay_ratio = 0.8
+decay_type = "cosine"
+min_lr_factor = 0.1
+
+[training]
+local_batch_size = 1
+seq_len = 4096
+max_norm = 1.0
+steps = 1000
+dataset = "c4"
+# dataset_path = "/path/to/c4"  # Uncomment to point to local preprocessed shards
+
+[parallelism]
+data_parallel_replicate_degree = 1
+data_parallel_shard_degree = -1  # auto: WORLD_SIZE / (pp * tp * cp * dp_replicate)
+fsdp_reshard_after_forward = "default"
+tensor_parallel_degree = 1  # Muon disallows FSDP+TP
+enable_async_tensor_parallel = false
+pipeline_parallel_degree = 1
+context_parallel_degree = 1
+expert_parallel_degree = 8
+expert_tensor_parallel_degree = 1
+
+[checkpoint]
+enable = false
+folder = "checkpoint"
+interval = 500
+last_save_model_only = false
+export_dtype = "float16"
+async_mode = "disabled" # ["disabled", "async", "async_with_pinned_mem"]
+
+[activation_checkpoint]
+mode = "full"  # ["none", "selective", "full"]
+selective_ac_option = "op"  # "int" = ac every positive int layer or 'op', ac based on ops policy
+
+[compile]
+enable = false
+components = ["model", "loss"]
+
+[quantize.linear.float8]
+enable_fsdp_float8_all_gather = false
+precompute_float8_dynamic_scale_for_fsdp = false
+filter_fqns = ["output", "router.gate"]
