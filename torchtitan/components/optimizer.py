@@ -5,7 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import functools
-from typing import Any, Generic, Iterator, TypeVar
+from typing import Any, Callable, Generic, Iterator, TypeVar
 
 import torch
 import torch.distributed.tensor
@@ -21,8 +21,9 @@ from torch.distributed.tensor import Replicate
 from torch.optim import Optimizer
 
 from torchtitan.components.ft import FTManager, has_torchft
-from torchtitan.config import Optimizer as OptimizerConfig
+from torchtitan.config import Optimizer as OptimizerConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed import ParallelDims
+from torchtitan.tools.logging import logger
 
 __all__ = [
     "OptimizersContainer",
@@ -98,7 +99,14 @@ class OptimizersContainer(Optimizer, Stateful, Generic[T]):
         for optimizer in self.optimizers:
             optimizer.zero_grad(*args, **kwargs)
 
+    def _maybe_synchronize_for_checkpoint(self) -> None:
+        for optimizer in self.optimizers:
+            sync_fn = getattr(optimizer, "synchronize_for_checkpoint", None)
+            if callable(sync_fn):
+                sync_fn()
+
     def state_dict(self) -> dict[str, Any]:
+        self._maybe_synchronize_for_checkpoint()
         func = functools.partial(
             get_optimizer_state_dict,
             options=StateDictOptions(flatten_optimizer_state_dict=True),
@@ -129,6 +137,26 @@ class OptimizersContainer(Optimizer, Stateful, Generic[T]):
         # We need to call Optimizer.__init__() to initialize some necessary optimizer
         # functionality such as hooks.
         Optimizer.__init__(self, all_params, optimizer_kwargs)
+
+
+class GroupedOptimizersContainer(OptimizersContainer):
+    def __init__(
+        self,
+        model_parts: list[nn.Module],
+        optimizer_cls: type[T],
+        optimizer_kwargs: dict[str, Any],
+        param_group_fn: Callable[[nn.Module], list[dict[str, Any]]],
+    ) -> None:
+        all_params: list[nn.Parameter] = []
+        self.optimizers = []
+        self.model_parts = model_parts
+        for model in self.model_parts:
+            param_groups = param_group_fn(model)
+            self.optimizers.append(optimizer_cls(param_groups, **optimizer_kwargs))
+            for group in param_groups:
+                all_params.extend(group["params"])
+        self._validate_length(len(self.model_parts))
+        self._post_init(all_params, optimizer_kwargs)
 
 
 class OptimizersInBackwardContainer(OptimizersContainer):
@@ -246,6 +274,50 @@ class FTOptimizersContainer(OptimizersContainer):
             super().zero_grad(*args, **kwargs)
 
 
+def _map_dtype(dtype_name: str | None, field_name: str) -> torch.dtype | None:
+    if dtype_name is None:
+        return None
+    if dtype_name not in TORCH_DTYPE_MAP:
+        raise ValueError(
+            f"Unsupported {field_name} value '{dtype_name}'. "
+            f"Supported values: {list(TORCH_DTYPE_MAP.keys())}."
+        )
+    return TORCH_DTYPE_MAP[dtype_name]
+
+
+def _build_matrix_scalar_param_groups(
+    model: nn.Module,
+    *,
+    matrix_algorithm: str,
+    scalar_algorithm: str,
+    is_matrix_param: Callable[[nn.Parameter], bool],
+) -> list[dict[str, Any]]:
+    matrix_params: list[nn.Parameter] = []
+    scalar_params: list[nn.Parameter] = []
+    for param in model.parameters():
+        if not param.requires_grad:
+            continue
+        if is_matrix_param(param):
+            matrix_params.append(param)
+        else:
+            scalar_params.append(param)
+
+    param_groups: list[dict[str, Any]] = []
+    if matrix_params:
+        param_groups.append({"params": matrix_params, "algorithm": matrix_algorithm})
+    if scalar_params:
+        param_groups.append({"params": scalar_params, "algorithm": scalar_algorithm})
+    return param_groups
+
+
+def _has_dtensor_params(model_parts: list[nn.Module]) -> bool:
+    for model in model_parts:
+        for param in model.parameters():
+            if isinstance(param, torch.distributed.tensor.DTensor):
+                return True
+    return False
+
+
 def build_optimizers(
     model_parts: list[nn.Module],
     optimizer_config: OptimizerConfig,
@@ -286,11 +358,133 @@ def build_optimizers(
             )
 
     name = optimizer_config.name
+    name_lower = name.lower()
     lr = optimizer_config.lr
+    mu = optimizer_config.mu
     beta1 = optimizer_config.beta1
     beta2 = optimizer_config.beta2
     eps = optimizer_config.eps
     weight_decay = optimizer_config.weight_decay
+
+    if name_lower in {"dion", "muon"}:
+        if optim_in_bwd:
+            raise NotImplementedError(
+                f"Optimizer in backward is not supported for {name}."
+            )
+        if ft_manager and ft_manager.enabled:
+            raise NotImplementedError(f"TorchFT is not supported with {name}.")
+        if optimizer_config.implementation != "for-loop":
+            logger.warning(
+                "Optimizer implementation '%s' is ignored for %s.",
+                optimizer_config.implementation,
+                name,
+            )
+
+        scalar_algorithm = optimizer_config.scalar_opt.lower()
+        if scalar_algorithm not in {"lion", "adamw"}:
+            raise ValueError(
+                f"Unsupported scalar_opt '{optimizer_config.scalar_opt}' for {name}."
+            )
+
+        if name_lower == "dion":
+            from torchtitan.components.optimizers import Dion, DionMixedPrecisionConfig
+
+            replicate_mesh_grad_sync = optimizer_config.dion_replicate_mesh_grad_sync
+            if replicate_mesh_grad_sync and parallel_dims.dp_replicate_enabled:
+                logger.warning(
+                    "Dion compressed DP sync is not compatible with TorchTitan's "
+                    "default DDP/FSDP gradient sync. Overriding "
+                    "dion_replicate_mesh_grad_sync to False."
+                )
+                replicate_mesh_grad_sync = False
+
+            has_dtensor_params = _has_dtensor_params(model_parts)
+            replicate_mesh = parallel_dims.get_optional_mesh("dp_replicate")
+            if replicate_mesh is not None and not has_dtensor_params:
+                replicate_mesh = replicate_mesh.get_group()
+
+            mixed_precision_config = None
+            momentum_dtype = _map_dtype(
+                optimizer_config.dion_momentum_dtype, "dion_momentum_dtype"
+            )
+            variance_dtype = _map_dtype(
+                optimizer_config.dion_variance_dtype, "dion_variance_dtype"
+            )
+            q_dtype = _map_dtype(optimizer_config.dion_q_dtype, "dion_q_dtype")
+            if any(
+                dtype is not None
+                for dtype in (momentum_dtype, variance_dtype, q_dtype)
+            ):
+                mixed_precision_config = DionMixedPrecisionConfig(
+                    momentum_dtype=momentum_dtype,
+                    variance_dtype=variance_dtype,
+                    Q_dtype=q_dtype,
+                )
+
+            optimizer_kwargs = {
+                "replicate_mesh": replicate_mesh,
+                "outer_shard_mesh": parallel_dims.get_optional_mesh("fsdp"),
+                "inner_shard_mesh": parallel_dims.get_optional_mesh("tp"),
+                "replicate_mesh_grad_sync": replicate_mesh_grad_sync,
+                "rank_fraction": optimizer_config.dion_rank_fraction,
+                "rank_multiple_of": optimizer_config.dion_rank_multiple_of,
+                "lr": lr,
+                "mu": mu,
+                "betas": (beta1, beta2),
+                "weight_decay": weight_decay,
+                "epsilon": eps,
+                "rcqr_oversample": optimizer_config.dion_oversample,
+                "mixed_precision_config": mixed_precision_config,
+            }
+
+            param_group_fn = functools.partial(
+                _build_matrix_scalar_param_groups,
+                matrix_algorithm="dion",
+                scalar_algorithm=scalar_algorithm,
+                is_matrix_param=lambda p: p.ndim == 2,
+            )
+            return GroupedOptimizersContainer(
+                model_parts, Dion, optimizer_kwargs, param_group_fn
+            )
+
+        if parallel_dims.fsdp_enabled and parallel_dims.tp_enabled:
+            raise NotImplementedError(
+                "Muon does not support FSDP+TP sharding; use Dion or disable one."
+            )
+
+        from torchtitan.components.optimizers import Muon
+
+        distributed_mesh = (
+            parallel_dims.get_optional_mesh("fsdp")
+            or parallel_dims.get_optional_mesh("tp")
+            or parallel_dims.get_optional_mesh("dp_replicate")
+        )
+        adjust_lr = optimizer_config.muon_adjust_lr
+        if adjust_lr == "none":
+            adjust_lr = None
+
+        optimizer_kwargs = {
+            "distributed_mesh": distributed_mesh,
+            "lr": lr,
+            "mu": mu,
+            "betas": (beta1, beta2),
+            "weight_decay": weight_decay,
+            "cautious_wd": optimizer_config.muon_cautious_wd,
+            "epsilon": eps,
+            "nesterov": optimizer_config.muon_nesterov,
+            "adjust_lr": adjust_lr,
+            "flatten": optimizer_config.muon_flatten,
+            "use_triton": optimizer_config.muon_use_triton,
+        }
+        param_group_fn = functools.partial(
+            _build_matrix_scalar_param_groups,
+            matrix_algorithm="muon",
+            scalar_algorithm=scalar_algorithm,
+            is_matrix_param=lambda p: p.ndim >= 2,
+        )
+        return GroupedOptimizersContainer(
+            model_parts, Muon, optimizer_kwargs, param_group_fn
+        )
 
     optim_implementation = optimizer_config.implementation
     assert optim_implementation in ["fused", "foreach", "for-loop"]
@@ -308,12 +502,12 @@ def build_optimizers(
     }
 
     optimizer_classes = {
-        "Adam": torch.optim.Adam,
-        "AdamW": torch.optim.AdamW,
+        "adam": torch.optim.Adam,
+        "adamw": torch.optim.AdamW,
     }
-    if name not in optimizer_classes:
+    if name_lower not in optimizer_classes:
         raise NotImplementedError(f"Optimizer {name} not added.")
-    optimizer_cls = optimizer_classes[name]
+    optimizer_cls = optimizer_classes[name_lower]
 
     if optim_in_bwd:
         return OptimizersInBackwardContainer(

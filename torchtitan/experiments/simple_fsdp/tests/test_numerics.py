@@ -6,7 +6,7 @@
 import copy
 
 import torch
-from torch.distributed._composable.fsdp import fully_shard
+from torchtitan.distributed.fsdp import fully_shard
 from torch.testing._internal.common_fsdp import FSDPTest
 
 from torchtitan.components.loss import cross_entropy_loss

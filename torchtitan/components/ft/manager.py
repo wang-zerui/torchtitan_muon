@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 
 import torch.nn as nn
-from torch.distributed._composable.fsdp.fully_shard import FSDPModule
+from torchtitan.distributed.fsdp import FSDPModule
 from torch.distributed.distributed_c10d import ReduceOp
 from torchtitan.components.ft.config import FaultTolerance as FTConfig
 from torchtitan.tools.logging import logger

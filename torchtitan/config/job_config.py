@@ -64,6 +64,9 @@ class Profiling:
     This is used to configure torch.profile.schedule.
     """
 
+    profile_merge_ranks: list[int] | None = None
+    """Ranks whose GPU traces are merged into a single timeline (None = all)."""
+
     enable_memory_snapshot: bool = False
     """Whether to dump memory snapshot"""
 
@@ -134,10 +137,13 @@ class Model:
 @dataclass
 class Optimizer:
     name: str = "AdamW"
-    """Optimizer to use"""
+    """Optimizer to use (e.g. AdamW, Adam, Dion, Muon). Muon does not support FSDP+TP."""
 
     lr: float = 8e-4
     """Learning rate to use"""
+
+    mu: float = 0.95
+    """Momentum factor for Dion/Muon optimizers"""
 
     beta1: float = 0.9
     beta2: float = 0.95
@@ -148,6 +154,11 @@ class Optimizer:
 
     weight_decay: float = 0.1
     """Weight decay to use"""
+
+    scalar_opt: Literal["lion", "adamw"] = "lion"
+    """
+    Scalar optimizer for non-matrix parameters when using Dion/Muon.
+    """
 
     implementation: Literal["for-loop", "foreach", "fused"] = "fused"
     """
@@ -164,6 +175,47 @@ class Optimizer:
     is not compatible with gradients clipping, users should not call
     register_post_accumulate_grad_hook after the optimizer is built.
     """
+
+    dion_rank_fraction: float = 1.0
+    """Low-rank fraction for Dion (1.0 means full-rank)."""
+
+    dion_rank_multiple_of: int = 1
+    """Round Dion's low-rank dimension up to a multiple of this value."""
+
+    dion_oversample: float = 1.25
+    """Oversampling factor for Dion randomized QR."""
+
+    dion_replicate_mesh_grad_sync: bool = False
+    """
+    If True, Dion will synchronize compressed states across replicate mesh.
+    When False, Dion expects gradients to be already synchronized.
+    """
+
+    dion_momentum_dtype: Literal["float16", "bfloat16", "float32"] | None = None
+    """Optional dtype for Dion momentum state."""
+
+    dion_variance_dtype: Literal["float16", "bfloat16", "float32"] | None = None
+    """Optional dtype for Dion variance state (AdamW-style)."""
+
+    dion_q_dtype: Literal["float16", "bfloat16", "float32"] | None = None
+    """Optional dtype for Dion Q matrix state."""
+
+    muon_adjust_lr: Literal["spectral_norm", "rms_norm", "none"] | None = (
+        "spectral_norm"
+    )
+    """Muon learning-rate adjustment mode (use None/'none' to disable)."""
+
+    muon_flatten: bool = False
+    """Whether to flatten 3D+ tensors into 2D for Muon updates."""
+
+    muon_nesterov: bool = False
+    """Whether to enable Nesterov momentum in Muon."""
+
+    muon_use_triton: bool = False
+    """Whether to use Triton kernels for Muon Newton-Schulz."""
+
+    muon_cautious_wd: bool = False
+    """Whether to apply cautious weight decay in Muon and scalar updates."""
 
 
 @dataclass

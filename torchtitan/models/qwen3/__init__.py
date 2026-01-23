@@ -8,7 +8,7 @@
 
 from torchtitan.components.loss import build_cross_entropy_loss
 from torchtitan.components.lr_scheduler import build_lr_schedulers
-from torchtitan.components.optimizer import build_optimizers
+from torchtitan.components.optimizer import build_optimizers_with_moe_load_balancing
 from torchtitan.components.tokenizer import build_hf_tokenizer
 from torchtitan.components.validate import build_validator
 from torchtitan.hf_datasets.text_datasets import build_text_dataloader
@@ -85,6 +85,18 @@ qwen3_args = {
     "8B": Qwen3ModelArgs(
         vocab_size=151936,
         max_seq_len=4096,
+        head_dim=128,
+        dim=4096,
+        n_layers=36,
+        n_heads=32,
+        n_kv_heads=8,
+        qk_norm=True,
+        hidden_dim=12288,
+        rope_theta=1000000,
+    ),
+    "8B-40K": Qwen3ModelArgs(
+        vocab_size=151936,
+        max_seq_len=40960,
         head_dim=128,
         dim=4096,
         n_layers=36,
@@ -188,6 +200,30 @@ qwen3_args = {
             score_before_experts=False,
         ),
     ),
+    "232B-A22B": Qwen3ModelArgs(
+        vocab_size=151936,
+        max_seq_len=262144,
+        head_dim=128,
+        dim=4096,
+        n_layers=94,
+        n_heads=64,
+        n_kv_heads=4,
+        qk_norm=True,
+        hidden_dim=12288,
+        rope_theta=5000000,
+        moe_enabled=True,
+        moe_inter_dim=1536,
+        moe_args=MoEArgs(
+            num_experts=128,
+            num_shared_experts=0,
+            top_k=8,
+            score_func="softmax",
+            route_norm=True,
+            route_scale=1.0,
+            score_before_experts=False,
+            load_balance_coeff=1e-3,
+        ),
+    ),
 }
 
 
@@ -197,7 +233,7 @@ def get_train_spec() -> TrainSpec:
         model_args=qwen3_args,  # Change from dict to Mapping
         parallelize_fn=parallelize_qwen3,
         pipelining_fn=None,
-        build_optimizers_fn=build_optimizers,
+        build_optimizers_fn=build_optimizers_with_moe_load_balancing,
         build_lr_schedulers_fn=build_lr_schedulers,
         build_dataloader_fn=build_text_dataloader,
         build_tokenizer_fn=build_hf_tokenizer,

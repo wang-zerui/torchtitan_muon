@@ -11,7 +11,7 @@ import torch
 from autoparallel.api import AutoParallel
 from autoparallel.auto_bucketing import configure_inductor_for_autobucketing
 
-from torch.distributed.fsdp import MixedPrecisionPolicy
+from torchtitan.distributed.fsdp import MixedPrecisionPolicy
 from torch.distributed.tensor.placement_types import Replicate, Shard
 
 from torchtitan.config import JobConfig, TORCH_DTYPE_MAP
