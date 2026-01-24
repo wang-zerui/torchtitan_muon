@@ -356,6 +356,14 @@ class Parallelism:
     - "never" will disable `reshard_after_forward` for all forward passes.
     """
 
+    fsdp_two_step_reduce_scatter: bool = False
+    """
+    If True, replace FSDP reduce-scatter with a two-step reduction:
+    first reduce gradients to rank0 of each data-parallel group, then scatter
+    the reduced result back to all ranks. Useful for experimenting with alternative
+    communication patterns.
+    """
+
     tensor_parallel_degree: int = 1
     """Tensor Parallelism degree. 1 means disabled."""
 

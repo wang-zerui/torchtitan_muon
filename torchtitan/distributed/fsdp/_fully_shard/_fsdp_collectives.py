@@ -456,6 +456,7 @@ def foreach_reduce(
     partial_reduce_output: torch.Tensor | None,  # only used for HSDP
     all_reduce_hook: Callable[[torch.Tensor], None] | None,
     force_sum_reduction_for_comms: bool = False,
+    two_step_reduce_scatter: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Event,
@@ -536,12 +537,34 @@ def foreach_reduce(
         )
         _div_if_needed(reduce_scatter_input, predivide_factor)
         if world_size > 1:
-            reduce_scatter_comm(
-                output_tensor=reduce_output,
-                input_tensor=reduce_scatter_input,
-                group=reduce_scatter_group,
-                op=reduce_scatter_op,
-            )
+            if two_step_reduce_scatter:
+                # Reduce to rank0, then scatter contiguous chunks to all ranks.
+                dist.reduce(
+                    reduce_scatter_input,
+                    dst=0,
+                    op=reduce_scatter_op,
+                    group=reduce_scatter_group,
+                )
+                if reduce_scatter_group.rank() == 0:
+                    chunks = torch.chunk(
+                        reduce_scatter_input, world_size, dim=0
+                    )
+                    scatter_list = [chunk.contiguous() for chunk in chunks]
+                else:
+                    scatter_list = None
+                dist.scatter(
+                    reduce_output,
+                    scatter_list=scatter_list,
+                    src=0,
+                    group=reduce_scatter_group,
+                )
+            else:
+                reduce_scatter_comm(
+                    output_tensor=reduce_output,
+                    input_tensor=reduce_scatter_input,
+                    group=reduce_scatter_group,
+                    op=reduce_scatter_op,
+                )
         else:
             # For single GPU, just copy the input to output (no actual reduce-scatter needed), and
             # account for a possible gradient_divide_factor.

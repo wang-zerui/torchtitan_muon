@@ -124,6 +124,7 @@ def parallelize_llama(
             pp_enabled=parallel_dims.pp_enabled,
             cpu_offload=job_config.training.enable_cpu_offload,
             reshard_after_forward_policy=job_config.parallelism.fsdp_reshard_after_forward,
+            two_step_reduce_scatter=job_config.parallelism.fsdp_two_step_reduce_scatter,
         )
 
         if parallel_dims.dp_replicate_enabled:
@@ -265,6 +266,7 @@ def apply_fsdp(
     pp_enabled: bool,
     cpu_offload: bool = False,
     reshard_after_forward_policy: str = "default",
+    two_step_reduce_scatter: bool = False,
 ):
     """
     Apply data parallelism (via FSDP2) to the model.
@@ -284,7 +286,11 @@ def apply_fsdp(
 
     """
     mp_policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=reduce_dtype)
-    fsdp_config = {"mesh": dp_mesh, "mp_policy": mp_policy}
+    fsdp_config = {
+        "mesh": dp_mesh,
+        "mp_policy": mp_policy,
+        "two_step_reduce_scatter": two_step_reduce_scatter,
+    }
     if cpu_offload:
         # pyrefly: ignore [bad-typed-dict-key]
         fsdp_config["offload_policy"] = CPUOffloadPolicy()

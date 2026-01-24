@@ -61,6 +61,7 @@ def fully_shard(
     mp_policy: MixedPrecisionPolicy = ...,
     offload_policy: OffloadPolicy = ...,
     ignored_params: set[nn.Parameter] | None = ...,
+    two_step_reduce_scatter: bool = ...,
 ) -> FSDPModule: ...
 
 
@@ -75,6 +76,7 @@ def fully_shard(
     mp_policy: MixedPrecisionPolicy = ...,
     offload_policy: OffloadPolicy = ...,
     ignored_params: set[nn.Parameter] | None = ...,
+    two_step_reduce_scatter: bool = ...,
 ) -> list[FSDPModule]: ...
 
 
@@ -93,6 +95,7 @@ def fully_shard(
     mp_policy: MixedPrecisionPolicy = MixedPrecisionPolicy(),
     offload_policy: OffloadPolicy = OffloadPolicy(),
     ignored_params: set[nn.Parameter] | None = None,
+    two_step_reduce_scatter: bool = False,
 ):
     """
     Apply fully sharded data parallelism (FSDP) to ``module``, where FSDP
@@ -232,6 +235,7 @@ def fully_shard(
             shard_placement_fn,
             mp_policy,
             offload_policy,
+            two_step_reduce_scatter=two_step_reduce_scatter,
         )
 
     # For Dynamo
@@ -610,6 +614,22 @@ class FSDPModule:
         state = self._get_fsdp_state()
         if (fsdp_param_group := state._fsdp_param_group) is not None:
             fsdp_param_group.set_allocate_memory_from_process_group(enable)
+
+    def set_two_step_reduce_scatter(
+        self, enable: bool, *, recurse: bool = True
+    ) -> None:
+        """
+        Toggle gradient reduction to use a two-step reduce-to-rank0 then scatter
+        instead of reduce-scatter. Useful for experiments where reduce-scatter
+        kernels are undesirable.
+        """
+        self_module = cast(nn.Module, self)
+        modules = list(self_module.modules()) if recurse else [self_module]
+        for module in modules:
+            if isinstance(module, FSDPModule):
+                state = module._get_fsdp_state()
+                if fsdp_param_group := state._fsdp_param_group:
+                    fsdp_param_group.two_step_reduce_scatter = enable
 
     def _set_unshard_async_op(self, async_op: bool):
         """

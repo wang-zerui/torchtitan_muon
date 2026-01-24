@@ -152,6 +152,7 @@ def parallelize_qwen3(
             ep_degree=parallel_dims.ep,
             edp_mesh=edp_mesh,
             gradient_divide_factor=parallel_dims.fsdp_gradient_divide_factor,
+            two_step_reduce_scatter=job_config.parallelism.fsdp_two_step_reduce_scatter,
         )
 
         if parallel_dims.dp_replicate_enabled:

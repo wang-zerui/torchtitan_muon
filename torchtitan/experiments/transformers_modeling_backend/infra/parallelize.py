@@ -95,6 +95,7 @@ def parallelize_hf_transformers(
             pp_enabled=parallel_dims.pp_enabled,
             cpu_offload=job_config.training.enable_cpu_offload,
             reshard_after_forward_policy=job_config.parallelism.fsdp_reshard_after_forward,
+            two_step_reduce_scatter=job_config.parallelism.fsdp_two_step_reduce_scatter,
         )
 
         if parallel_dims.dp_replicate_enabled:
@@ -285,6 +286,7 @@ def apply_fsdp(
     ep_degree: int = 1,
     dp_mod_ep_mesh: DeviceMesh | None = None,
     gradient_divide_factor: int | None = None,
+    two_step_reduce_scatter: bool = False,
 ):
     """
     Apply data parallelism (via FSDP2) to the model.
@@ -304,7 +306,11 @@ def apply_fsdp(
 
     """
     mp_policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=reduce_dtype)
-    fsdp_config = {"mesh": dp_mesh, "mp_policy": mp_policy}
+    fsdp_config = {
+        "mesh": dp_mesh,
+        "mp_policy": mp_policy,
+        "two_step_reduce_scatter": two_step_reduce_scatter,
+    }
     if cpu_offload:
         fsdp_config["offload_policy"] = CPUOffloadPolicy()
 

@@ -165,6 +165,7 @@ def parallelize_llama(
             ep_degree=parallel_dims.ep,
             edp_mesh=edp_mesh,
             gradient_divide_factor=parallel_dims.fsdp_gradient_divide_factor,
+            two_step_reduce_scatter=job_config.parallelism.fsdp_two_step_reduce_scatter,
         )
 
         if parallel_dims.dp_replicate_enabled:
@@ -296,6 +297,7 @@ def apply_fsdp(
     ep_degree: int = 1,
     edp_mesh: DeviceMesh | None = None,
     gradient_divide_factor: int | None = None,
+    two_step_reduce_scatter: bool = False,
 ):
     """
     Apply data parallelism (via FSDP2) to the model.
@@ -315,7 +317,11 @@ def apply_fsdp(
 
     """
     mp_policy = MixedPrecisionPolicy(param_dtype=param_dtype, reduce_dtype=reduce_dtype)
-    fsdp_config: dict[str, Any] = {"mesh": dp_mesh, "mp_policy": mp_policy}
+    fsdp_config: dict[str, Any] = {
+        "mesh": dp_mesh,
+        "mp_policy": mp_policy,
+        "two_step_reduce_scatter": two_step_reduce_scatter,
+    }
     if cpu_offload:
         fsdp_config["offload_policy"] = CPUOffloadPolicy()
 
