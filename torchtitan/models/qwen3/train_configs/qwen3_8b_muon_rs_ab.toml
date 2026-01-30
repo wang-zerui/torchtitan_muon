@@ -1,0 +1,76 @@
+# Short-run Qwen3-8B Muon config for loss-alignment A/B (8 GPUs).
+
+[job]
+dump_folder = "./outputs/qwen3_muon_pre_rs_ab"
+description = "Qwen3 8B Muon pre-RS momentum A/B"
+
+[profiling]
+enable_profiling = true
+profile_freq = 10
+
+[metrics]
+log_freq = 1
+enable_tensorboard = true
+enable_wandb = true
+save_tb_folder = "./outputs/qwen3_muon_pre_rs_ab/tb"
+
+[model]
+name = "qwen3"
+flavor = "8B"
+hf_assets_path = "./assets/hf/Qwen3-8B"
+
+[optimizer]
+name = "muon"
+lr = 3e-4
+mu = 0.9
+beta1 = 0.9
+beta2 = 0.95
+eps = 1e-8
+weight_decay = 0.01
+muon_adjust_lr = "spectral_norm"
+muon_flatten = false
+muon_nesterov = false
+muon_use_triton = false
+muon_cautious_wd = false
+implementation = "for-loop"
+
+[lr_scheduler]
+warmup_steps = 5
+decay_ratio = 1.0
+decay_type = "linear"
+
+[training]
+local_batch_size = 1
+seq_len = 8192 
+steps = 20 
+dataset = "c4_test"
+dtype = "bfloat16"
+mixed_precision_param = "bfloat16"
+mixed_precision_reduce = "float32"
+max_norm = 1.0
+
+[parallelism]
+data_parallel_replicate_degree = 1
+data_parallel_shard_degree = 8  # FSDP across 8 ranks
+tensor_parallel_degree = 1
+pipeline_parallel_degree = 1
+context_parallel_degree = 1
+expert_parallel_degree = 1
+expert_tensor_parallel_degree = 1
+fsdp_reshard_after_forward = "default"
+fsdp_two_step_reduce_scatter = false
+
+[checkpoint]
+enable = false
+
+[compile]
+enable = false
+
+[activation_checkpoint]
+mode = "none"
+
+[debug]
+seed = 1234
+
+[validation]
+enable = false

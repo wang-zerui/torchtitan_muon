@@ -36,6 +36,10 @@ from ._fsdp_common import (
     TrainingState,
 )
 from ._fsdp_param import alloc_storage, FSDPParam, ParamModuleInfo, ShardedState
+from ._fsdp_debug import (
+    log_momentum_before_reduce_scatter,
+    add_momentum_pre_reduce_scatter,
+)
 
 
 logger = logging.getLogger("torch.distributed.fsdp.fully_shard")
@@ -557,6 +561,15 @@ class FSDPParamGroup:
             else:
                 all_reduce_stream = self.comm_ctx.all_reduce_stream
 
+            # Optional debug: inject momentum before reduce-scatter (env-gated)
+            for fp, grad in zip(fsdp_params_with_grad, unsharded_grads):
+                add_momentum_pre_reduce_scatter(
+                    fp, grad, self._reduce_scatter_process_group
+                )
+            # Optional debug: log momentum shard stats before reduce-scatter
+            log_momentum_before_reduce_scatter(
+                fsdp_params_with_grad, tag="post_bwd"
+            )
             self._wait_for_post_backward()
             (
                 reduce_scatter_input,

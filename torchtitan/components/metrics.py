@@ -352,6 +352,8 @@ class MetricsProcessor:
     gpu_peak_flops: float
     ntokens_since_last_log: int
     data_loading_times: list[float]
+    forward_backward_times: list[float]
+    optimizer_step_times: list[float]
     time_last_log: float
 
     num_flops_per_token: int
@@ -381,6 +383,8 @@ class MetricsProcessor:
         )
         self.ntokens_since_last_log = 0
         self.data_loading_times = []
+        self.forward_backward_times = []
+        self.optimizer_step_times = []
         self.time_last_log = time.perf_counter()
         self.device_memory_monitor.reset_peak_stats()
 
@@ -393,6 +397,17 @@ class MetricsProcessor:
     def should_log(self, step: int) -> bool:
         return step == 1 or step % self.job_config.metrics.log_freq == 0
 
+    @staticmethod
+    def synchronize_device() -> None:
+        """Synchronize the current device if supported (e.g., CUDA/XPU).
+
+        This ensures recorded timings include GPU execution rather than only CPU
+        launch overheads.
+        """
+        sync_fn = getattr(device_module, "synchronize", None)
+        if callable(sync_fn):
+            sync_fn()
+
     def log(
         self,
         step: int,
@@ -404,6 +419,25 @@ class MetricsProcessor:
         assert self.num_flops_per_token > 0, "num_flops_per_token must be set"
 
         time_delta = time.perf_counter() - self.time_last_log
+
+        total_fwd_bwd = sum(self.forward_backward_times)
+        total_opt_step = sum(self.optimizer_step_times)
+        time_forward_backward = (
+            total_fwd_bwd / len(self.forward_backward_times)
+            if self.forward_backward_times
+            else 0.0
+        )
+        time_optimizer_step = (
+            total_opt_step / len(self.optimizer_step_times)
+            if self.optimizer_step_times
+            else 0.0
+        )
+        time_forward_backward_pct = (
+            100 * total_fwd_bwd / time_delta if time_delta > 0 else 0.0
+        )
+        time_optimizer_step_pct = (
+            100 * total_opt_step / time_delta if time_delta > 0 else 0.0
+        )
 
         # tokens per second per device, abbreviated as tps
         tps = self.ntokens_since_last_log / (
@@ -431,6 +465,10 @@ class MetricsProcessor:
             "time_metrics/end_to_end(s)": time_end_to_end,
             "time_metrics/data_loading(s)": time_data_loading,
             "time_metrics/data_loading(%)": time_data_loading_pct,
+            "time_metrics/fwd_bwd(s)": time_forward_backward,
+            "time_metrics/fwd_bwd(%)": time_forward_backward_pct,
+            "time_metrics/optimizer_step(s)": time_optimizer_step,
+            "time_metrics/optimizer_step(%)": time_optimizer_step_pct,
             "memory/max_active(GiB)": device_mem_stats.max_active_gib,
             "memory/max_active(%)": device_mem_stats.max_active_pct,
             "memory/max_reserved(GiB)": device_mem_stats.max_reserved_gib,
@@ -447,17 +485,23 @@ class MetricsProcessor:
         color = self.color
         logger.info(
             f"{color.red}step: {step:2}  "
-            f"{color.green}loss: {global_avg_loss:7.4f}  "
+            f"{color.green}loss: {global_avg_loss:11.8f}  "
             f"{color.orange}grad_norm: {grad_norm:7.4f}  "
             f"{color.turquoise}memory: {device_mem_stats.max_reserved_gib:5.2f}GiB"
             f"({device_mem_stats.max_reserved_pct:.2f}%)  "
             f"{color.blue}tps: {round(tps):,}  "
             f"{color.cyan}tflops: {tflops:,.2f}  "
-            f"{color.magenta}mfu: {mfu:.2f}%{color.reset}"
+            f"{color.magenta}mfu: {mfu:.2f}%  "
+            f"{color.yellow}fwd-bwd: {time_forward_backward * 1e3:7.2f}ms"
+            f"({time_forward_backward_pct:5.1f}%)  "
+            f"{color.white}opt_step: {time_optimizer_step * 1e3:7.2f}ms"
+            f"({time_optimizer_step_pct:5.1f}%){color.reset}"
         )
 
         self.ntokens_since_last_log = 0
         self.data_loading_times.clear()
+        self.forward_backward_times.clear()
+        self.optimizer_step_times.clear()
         self.time_last_log = time.perf_counter()
         self.device_memory_monitor.reset_peak_stats()
 
@@ -491,6 +535,8 @@ class MetricsProcessor:
         )
 
         self.ntokens_since_last_log = 0
+        self.forward_backward_times.clear()
+        self.optimizer_step_times.clear()
         self.time_last_log = time.perf_counter()
         self.device_memory_monitor.reset_peak_stats()
 

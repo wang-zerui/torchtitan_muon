@@ -560,6 +560,12 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
         parallel_dims = self.parallel_dims
 
         accumulated_losses = []
+
+        # Measure forward+backward time with device synchronization to capture
+        # actual GPU execution time.
+        self.metrics_processor.synchronize_device()
+        fwd_bwd_start = time.perf_counter()
+
         # If data runs out during gradient accumulation, that
         # entire step will not be executed.
         for _microbatch in range(self.gradient_accumulation_steps):
@@ -567,6 +573,12 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             input_dict, labels = next(data_iterator)
             loss = self.forward_backward_step(input_dict, labels)
             accumulated_losses.append(loss.detach())
+
+        self.metrics_processor.synchronize_device()
+        fwd_bwd_end = time.perf_counter()
+        self.metrics_processor.forward_backward_times.append(
+            fwd_bwd_end - fwd_bwd_start
+        )
 
         grad_norm = dist_utils.clip_grad_norm_(
             [p for m in self.model_parts for p in m.parameters()],
@@ -576,7 +588,15 @@ class Trainer(torch.distributed.checkpoint.stateful.Stateful):
             ep_enabled=parallel_dims.ep_enabled,
         )
         self.checkpointer.maybe_wait_for_staging()
+
+        # Measure optimizer step time with device synchronization as well.
+        self.metrics_processor.synchronize_device()
+        opt_start = time.perf_counter()
         self.optimizers.step()
+        self.metrics_processor.synchronize_device()
+        opt_end = time.perf_counter()
+        self.metrics_processor.optimizer_step_times.append(opt_end - opt_start)
+
         self.lr_schedulers.step()
 
         # Reduce the data collected over gradient accumulation steps.

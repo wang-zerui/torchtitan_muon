@@ -17,6 +17,12 @@ from .opt_utils import (
 )
 from .scalar_opts import adamw_update_foreach_async, lion_update_foreach_async
 import os
+from torchtitan.distributed.fsdp._fully_shard._fsdp_debug import register_muon_optimizer
+
+import torch._dynamo as dynamo
+dynamo.config.cache_size_limit = 8192      # 视模型规模再调大
+dynamo.config.recompile_limit = 8192       # 可选，同步放宽
+dynamo.config.fail_on_recompile_limit_hit = False  # 可选：避免硬错误，只给警告
 
 def _log_muon_tensor_stats(
     tensor: Tensor, step: int, device_rank: int, stage: str
@@ -158,6 +164,11 @@ class Muon(Optimizer):
                 f"Invalid distributed_mesh type: {type(distributed_mesh)}. Expected DeviceMesh or ProcessGroup."
             )
         self._distributed_mesh = distributed_mesh
+        self._pre_rs_momentum = os.getenv("TORCHTITAN_PRE_RS_MOMENTUM", "0") == "1"
+        try:
+            register_muon_optimizer(self)
+        except Exception:
+            pass
 
         # Newton-Schulz configuration
         if newton_schulz_func is not None:
@@ -263,6 +274,7 @@ class Muon(Optimizer):
                 newton_schulz_func=self._newton_schulz_func,
                 cautious_wd=group["cautious_wd"],
                 step=group["step"],
+                pre_rs_momentum=self._pre_rs_momentum,
             )
 
             # Create batches of parameters of size self._world_size
@@ -440,7 +452,7 @@ class Muon(Optimizer):
 
 def muon_update_batch_async(
     X: List[Tensor],  # Model weights (modified in place)
-    G: List[Tensor],  # Gradient
+    G: List[Tensor],  # Gradient (or momentum-updated grad if pre_rs_momentum)
     M: List[Tensor],  # Momentum buffer (modified in place)
     lr: Tensor,  # Learning rate (scalar tensor)
     momentum: Tensor,  # Momentum factor (scalar tensor)
@@ -456,6 +468,7 @@ def muon_update_batch_async(
     newton_schulz_func: Optional[Callable] = None,
     cautious_wd: bool = False,
     step: int = 0,  # Global optimizer step (for logging only)
+    pre_rs_momentum: bool = False,
 ) -> Generator[None, None, None]:
     """
     Batched version of Muon update. Batch size should be equal to number of GPUs.
@@ -466,13 +479,32 @@ def muon_update_batch_async(
     assert len(X) == len(G)
     assert len(X) == len(M)
 
-    # Update momentum and compute the inputs for orthogonalization
-    U = muon_update_pre_orthogonalize(
-        G=to_local(G),
-        M=to_local(M),
-        momentum=momentum,
-        nesterov=nesterov,
-    )
+    G_local = to_local(G)
+    M_local = to_local(M)
+
+    if pre_rs_momentum:
+        # G_local already equals mu*M_prev + grad_avg
+        U = []
+        for g, m_prev in zip(G_local, M_local):
+            g_f = g.to(torch.float32)
+            m_prev_f = m_prev.to(torch.float32)
+            grad_rec = g_f - momentum * m_prev_f
+            m_prev.copy_(g_f)  # update momentum state to M_new (may downcast)
+            if nesterov:
+                u = momentum * g_f + grad_rec
+            else:
+                u = g_f
+            U.append(u)
+    else:
+        # Update momentum and compute the inputs for orthogonalization
+        U = muon_update_pre_orthogonalize(
+            G=G_local,
+            M=M_local,
+            momentum=momentum,
+            nesterov=nesterov,
+        )
+    # Ensure communication path uses float32 for U
+    U = [u.to(torch.float32) for u in U]
     _log_muon_list_stats(U, step, device_rank, "pre-NS")
 
     # Get one whole matrix for each device to orthogonalize
@@ -489,18 +521,19 @@ def muon_update_batch_async(
             X[0].size(shard_dim) % world_size == 0
         ), f"Shard dimension {shard_dim} size {X[0].size(shard_dim)} is not divisible by world size {world_size}."
 
-        # Allocate buffers to receive shards of one whole matrix from other devices
-        single_matrix_shards = [torch.empty_like(u) for u in U]
+        # Work in fp32 for communication
+        U_fp32 = [u.to(torch.float32) for u in U]
+        single_matrix_shards = [torch.empty_like(u) for u in U_fp32]
 
         # Redistribute the shards to form one unique full tensor on each device
         work = dist.all_to_all(
-            single_matrix_shards, U, group=process_group, async_op=True
+            single_matrix_shards, U_fp32, group=process_group, async_op=True
         )
         yield
         work.wait()
 
         # Concatentate shards to form a whole matrix to orthogonalize
-        single_matrix = torch.cat(single_matrix_shards, dim=shard_dim)
+        single_matrix = torch.cat(single_matrix_shards, dim=shard_dim).to(torch.float32)
         _log_muon_tensor_stats(single_matrix, step, device_rank, "pre-NS-sharded")
         single_matrix = muon_update_newton_schulz(
             single_matrix,
@@ -509,6 +542,8 @@ def muon_update_batch_async(
             epsilon=epsilon,
         )
         _log_muon_tensor_stats(single_matrix, step, device_rank, "post-NS-sharded")
+        # Keep communication buffers in fp32 to match the pre-NS tensors
+        single_matrix = single_matrix.to(torch.float32)
 
         # Split result back into shards
         # Contiguous is needed for all-to-all to work correctly
@@ -516,13 +551,18 @@ def muon_update_batch_async(
             x.contiguous()
             for x in torch.tensor_split(single_matrix, world_size, dim=shard_dim)
         ]
-
         # Redistribute the orthogonalized tensor back to original layout
+        if pre_rs_momentum:
+            single_matrix_shards = [s.float() for s in single_matrix_shards]
+            U = [u.to(dtype=torch.float32) for u in U]
+        U_fp32 = [torch.empty_like(u) for u in U_fp32]
         work = dist.all_to_all(
-            U, single_matrix_shards, group=process_group, async_op=True
+            U_fp32, single_matrix_shards, group=process_group, async_op=True
         )
         yield
         work.wait()
+        # Cast U back to param dtype for optimizer update
+        U = [u.to(dtype=X[0].dtype) for u in U_fp32]
 
     # Matrices are not sharded, so we can distribute the batch across different devices
     # Get a single matrix of the batch corresponding to this device
@@ -530,7 +570,8 @@ def muon_update_batch_async(
         assert len(U) == world_size, "Batch size must equal world size"
         assert process_group is not None
 
-        single_matrix = U[device_rank]
+        U_fp32 = [u.to(torch.float32) for u in U]
+        single_matrix = U_fp32[device_rank]
         assert not isinstance(single_matrix, DTensor)
 
         _log_muon_tensor_stats(single_matrix, step, device_rank, "pre-NS-local")
@@ -541,30 +582,35 @@ def muon_update_batch_async(
             epsilon=epsilon,
         )
         _log_muon_tensor_stats(single_matrix, step, device_rank, "post-NS-local")
+        # all_gather requires matching dtypes between input and output buffers
+        single_matrix = single_matrix.to(torch.float32)
 
         # Allocate empty tensors to receive updates from other devices
-        U = [torch.empty_like(u) for u in U]
+        U_fp32 = [torch.empty_like(u) for u in U_fp32]
 
         # All gather orthogonalized results from other devices into buffer
         work = dist.all_gather(
-            U, single_matrix.contiguous(), group=process_group, async_op=True
+            U_fp32, single_matrix.contiguous(), group=process_group, async_op=True
         )
         yield
         work.wait()
+        U = [u.to(dtype=X[0].dtype) for u in U_fp32]
 
     # Single tensor with no sharded dimension. This happens in 2 cases:
     # - Running on a single GPU
     # - 3D+ tensors sharded along a batch dimension (different whole matrices per device)
     else:
         assert len(U) == 1
-        _log_muon_tensor_stats(U[0], step, device_rank, "pre-NS-single")
-        U[0] = muon_update_newton_schulz(
-            U[0],
+        U_fp32 = U[0].to(torch.float32)
+        _log_muon_tensor_stats(U_fp32, step, device_rank, "pre-NS-single")
+        U_fp32 = muon_update_newton_schulz(
+            U_fp32,
             newton_schulz_func=newton_schulz_func,
             flatten=flatten,
             epsilon=epsilon,
         )
-        _log_muon_tensor_stats(U[0], step, device_rank, "post-NS-single")
+        _log_muon_tensor_stats(U_fp32, step, device_rank, "post-NS-single")
+        U[0] = U_fp32.to(dtype=X[0].dtype)
 
     # Compute scaled learning rate
     # Do this before to_local(X) because we use the full tensor shape, not the shard shape
@@ -600,8 +646,9 @@ def muon_update_pre_orthogonalize(
     Inputs and outputs should be lists of regular Tensor, not DTensor.
     This is a separate function for compatibility with torch.compile().
     """
-    dtype = M[0].dtype
-    G = [g.to(dtype=dtype) for g in G]
+    # Keep momentum buffer in its dtype (often bf16), but keep U in float32 to avoid
+    # precision loss during communication / Newton-Schulz.
+    G = [g.to(dtype=M[0].dtype) for g in G]
 
     # Update momentum with new gradient
     torch._foreach_mul_(M, momentum)
@@ -613,8 +660,7 @@ def muon_update_pre_orthogonalize(
     else:
         U = M
 
-    # Convert to bfloat16 before communication
-    U = [u.to(dtype=torch.bfloat16) for u in U]
+    U = [u.to(dtype=torch.float32) for u in U]
 
     return U
 

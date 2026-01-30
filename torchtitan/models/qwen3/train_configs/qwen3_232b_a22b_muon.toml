@@ -8,7 +8,7 @@ description = "Qwen3 232B-A22B training with Muon"
 
 [profiling]
 enable_profiling = true 
-save_traces_folder = "profile_trace"
+save_traces_folder = "profile_trace/Qwen3-232B-A22B"
 profile_freq = 100
 
 [metrics]
@@ -19,7 +19,7 @@ save_tb_folder = "tb"
 [model]
 name = "qwen3"
 flavor = "232B-A22B"
-hf_assets_path = "./assets/hf/Qwen3-232B-A22B"
+hf_assets_path = "./assets/hf/Qwen3-235B-A22B-Thinking-2507"
 # converters = ["float8"]
 
 [optimizer]
@@ -55,7 +55,7 @@ tensor_parallel_degree = 1  # Muon disallows FSDP+TP
 enable_async_tensor_parallel = false
 pipeline_parallel_degree = 1
 context_parallel_degree = 1
-expert_parallel_degree = 8
+expert_parallel_degree = 1
 expert_tensor_parallel_degree = 1
 
 [checkpoint]

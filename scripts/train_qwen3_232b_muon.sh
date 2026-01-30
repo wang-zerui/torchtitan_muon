@@ -73,8 +73,5 @@ export CONFIG_FILE WORLD_SIZE
 # PY
 
 PYTORCH_ALLOC_CONF="expandable_segments:True" \
-/cpfs/user/wangzerui/my_envs/miniconda3/envs/torchtitan/bin/python -m torch.distributed.run --nnodes="${NNODES}" --nproc_per_node="${NPROC_PER_NODE}" \
-    --node_rank="${NODE_RANK}" --rdzv_backend=c10d \
-    --rdzv_endpoint="${MASTER_ADDR}:${MASTER_PORT}" --rdzv_id="${RDZV_ID}" \
-    --local-ranks-filter "${LOG_RANK}" --role rank --tee 3 \
+/cpfs/user/wangzerui/my_envs/miniconda3/envs/torchtitan/bin/python -m torch.distributed.run --start_method spawn --nproc_per_node 8 --nnodes $WORLD_SIZE --node_rank $RANK --master_addr $MASTER_ADDR --master_port $MASTER_PORT \
     -m "${TRAIN_FILE}" --job.config_file "${CONFIG_FILE}" "$@"

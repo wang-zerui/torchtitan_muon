@@ -5,6 +5,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import functools
+import os
 from typing import Any, Callable, Generic, Iterator, TypeVar
 
 import torch
@@ -24,6 +25,10 @@ from torchtitan.components.ft import FTManager, has_torchft
 from torchtitan.config import Optimizer as OptimizerConfig, TORCH_DTYPE_MAP
 from torchtitan.distributed import ParallelDims
 from torchtitan.tools.logging import logger
+from torchtitan.distributed.fsdp._fully_shard._fsdp_debug import (
+    register_optimizers_for_momentum_logging,
+    register_muon_optimizer,
+)
 
 __all__ = [
     "OptimizersContainer",
@@ -37,6 +42,30 @@ if has_torchft:
 
 
 T = TypeVar("T", bound=Optimizer)
+
+
+def _maybe_register_fsdp_momentum_logging(optimizers) -> None:
+    """Register optimizers for FSDP momentum logging (env-gated)."""
+
+    if os.getenv("TORCHTITAN_LOG_FSDP_MOMENTUM", "0") != "1":
+        return
+    # Best-effort: if debug helper is present, register; otherwise silently skip.
+    try:
+        register_optimizers_for_momentum_logging(optimizers)
+    except Exception:
+        return
+
+
+def _maybe_register_muon_hparams(optimizers) -> None:
+    """Record Muon hyperparams for pre-RS momentum injection (env-gated)."""
+
+    if os.getenv("TORCHTITAN_PRE_RS_MOMENTUM", "0") != "1":
+        return
+    try:
+        for opt in optimizers if isinstance(optimizers, list) else [optimizers]:
+            register_muon_optimizer(opt)
+    except Exception:
+        return
 
 
 class OptimizersContainer(Optimizer, Stateful, Generic[T]):
@@ -83,6 +112,8 @@ class OptimizersContainer(Optimizer, Stateful, Generic[T]):
             all_params.extend(params)
         self._validate_length(len(self.model_parts))
         self._post_init(all_params, optimizer_kwargs)
+        _maybe_register_fsdp_momentum_logging(self.optimizers)
+        _maybe_register_muon_hparams(self.optimizers)
 
     def __iter__(self) -> Iterator[T]:
         return iter(self.optimizers)
@@ -157,6 +188,8 @@ class GroupedOptimizersContainer(OptimizersContainer):
                 all_params.extend(group["params"])
         self._validate_length(len(self.model_parts))
         self._post_init(all_params, optimizer_kwargs)
+        _maybe_register_fsdp_momentum_logging(self.optimizers)
+        _maybe_register_muon_hparams(self.optimizers)
 
 
 class OptimizersInBackwardContainer(OptimizersContainer):
@@ -232,6 +265,8 @@ class FTOptimizersContainer(OptimizersContainer):
         # Whether to determine quorum using FT.optimizer,
         # in semi-sync training we use the synchronization step to start quorum
         self._use_ft_optimizer: bool = use_ft_optimizer
+        _maybe_register_fsdp_momentum_logging(self.optimizers)
+        _maybe_register_muon_hparams(self.optimizers)
 
     def init_cache_state_dict(self) -> None:
         self.cache_state_dict = super().state_dict()
